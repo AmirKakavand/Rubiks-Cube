@@ -12,7 +12,7 @@ export type Axis = "x" | "y" | "z";
 export interface Move {
   axis: Axis;
   layer: -1 | 0 | 1;
-  dir: 1 | -1; // 1 = +90 deg, -1 = -90 deg
+  dir: 1 | -1;
   notation: string;
 }
 
@@ -22,6 +22,7 @@ interface RubiksCubeProps {
   onQueueMove: (move: Move) => void;
   onCubeStateChange: (isSolved: boolean) => void;
   onSnapFeedback?: (isScrambleMove: boolean) => void;
+  onReady?: () => void;
   isScrambling?: boolean;
 }
 
@@ -29,7 +30,7 @@ interface CubeletRecord {
   object: THREE.Object3D;
   initialPos: THREE.Vector3;
   initialQuat: THREE.Quaternion;
-  logicalGrid: THREE.Vector3; // (-1, 0, 1) coordinates
+  logicalGrid: THREE.Vector3;
 }
 
 const AXES_VECTORS: Record<Axis, THREE.Vector3> = {
@@ -37,6 +38,9 @@ const AXES_VECTORS: Record<Axis, THREE.Vector3> = {
   y: new THREE.Vector3(0, 1, 0),
   z: new THREE.Vector3(0, 0, 1),
 };
+
+// Reusable math objects to prevent GC stutters in useFrame
+const TMP_QUAT = new THREE.Quaternion();
 
 export function moveToNotation(axis: Axis, layer: -1 | 0 | 1, dir: 1 | -1): string {
   if (axis === "y" && layer === 1) return dir === -1 ? "U" : "U'";
@@ -48,10 +52,6 @@ export function moveToNotation(axis: Axis, layer: -1 | 0 | 1, dir: 1 | -1): stri
   return `${axis.toUpperCase()}${layer}${dir > 0 ? "+" : "-"}`;
 }
 
-/**
- * Tactile magnetic-detent easing curve:
- * Accelerates briskly, slightly overshoots 1.0 (~4%), and snaps back firmly into place.
- */
 function tactileSnapEase(t: number): number {
   if (t >= 1) return 1;
   const c1 = 1.45;
@@ -65,6 +65,7 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
   onQueueMove,
   onCubeStateChange,
   onSnapFeedback,
+  onReady,
   isScrambling = false,
 }) => {
   const modelPath =
@@ -83,7 +84,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
   const [ready, setReady] = useState(false);
   const hasFramedCameraRef = useRef(false);
 
-  // Sync props into refs for 60fps access without stale closures
   const moveQueueRef = useRef<Move[]>(moveQueue);
   moveQueueRef.current = moveQueue;
 
@@ -99,14 +99,15 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
   const onSnapFeedbackRef = useRef(onSnapFeedback);
   onSnapFeedbackRef.current = onSnapFeedback;
 
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
+
   const isScramblingRef = useRef(isScrambling);
   isScramblingRef.current = isScrambling;
 
-  // Synchronous gesture lock + cooldown to prevent double-rotations on fast touchscreens
   const gestureLockRef = useRef(false);
   const lastMoveTimestampRef = useRef(0);
 
-  // Active animation state
   const activeAnimRef = useRef<{
     move: Move;
     progress: number;
@@ -115,7 +116,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
     snapTriggered: boolean;
   } | null>(null);
 
-  // Screen-space + 3D pointer drag state
   const dragStateRef = useRef<{
     active: boolean;
     pointerId: number;
@@ -125,21 +125,20 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
     hitPoint: THREE.Vector3;
   } | null>(null);
 
-  // Automatically frame camera distance based on viewport aspect ratio (fixes huge mobile zoom)
+  // Frame camera distance dynamically based on viewport aspect ratio
   useEffect(() => {
     if (hasFramedCameraRef.current) return;
     const aspect = size.width / Math.max(1, size.height);
-    // Base direction from origin
     const baseDir = new THREE.Vector3(5.6, 4.8, 6.4).normalize();
-    // On narrow portrait screens (aspect ~0.46), pull camera back so horizontal FOV comfortably fits the cube
-    const distance = aspect < 1 ? THREE.MathUtils.clamp(8.6 / Math.pow(aspect, 0.65), 10.5, 16.5) : 9.6;
+    const distance =
+      aspect < 1 ? THREE.MathUtils.clamp(8.6 / Math.pow(aspect, 0.65), 10.5, 16.5) : 9.6;
     camera.position.copy(baseDir.multiplyScalar(distance));
     camera.lookAt(0, 0, 0);
     camera.updateProjectionMatrix();
     hasFramedCameraRef.current = true;
   }, [size.width, size.height, camera]);
 
-  // Initialize and normalize the loaded GLB model on mount
+  // Initialize, deduplicate materials, and normalize the loaded GLB model
   useEffect(() => {
     if (!gltf || !gltf.scene || !rootGroupRef.current) return;
 
@@ -158,6 +157,27 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
       rootGroupRef.current.remove(rootGroupRef.current.children[0]);
     }
 
+    // Deduplicate materials by color/name so all 27 cubelets share just ~7 GPU shader instances
+    const sharedMaterials = new Map<string, THREE.Material>();
+
+    const getOptimizedMaterial = (mat: THREE.Material): THREE.Material => {
+      const std = mat as THREE.MeshStandardMaterial;
+      const colorHex = std.color ? std.color.getHexString() : "ffffff";
+      const key = `${mat.name}_${colorHex}`;
+
+      let cached = sharedMaterials.get(key);
+      if (!cached) {
+        const optimized = mat.clone() as THREE.MeshStandardMaterial;
+        if ("roughness" in optimized) optimized.roughness = 0.28;
+        if ("metalness" in optimized) optimized.metalness = 0.05;
+        if ("envMapIntensity" in optimized) optimized.envMapIntensity = 0.85;
+        optimized.needsUpdate = true;
+        sharedMaterials.set(key, optimized);
+        cached = optimized;
+      }
+      return cached;
+    };
+
     const records: CubeletRecord[] = [];
     const rawChildren = [...clonedScene.children];
     const step = 3.2 / 3;
@@ -166,14 +186,12 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
       child.traverse((node) => {
         if ((node as THREE.Mesh).isMesh) {
           const mesh = node as THREE.Mesh;
-          mesh.castShadow = true;
-          mesh.receiveShadow = true;
+          mesh.castShadow = false;
+          mesh.receiveShadow = false;
           if (mesh.material) {
-            const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-            mats.forEach((m) => {
-              if ("roughness" in m) (m as THREE.MeshStandardMaterial).roughness = 0.26;
-              if ("metalness" in m) (m as THREE.MeshStandardMaterial).metalness = 0.08;
-            });
+            mesh.material = Array.isArray(mesh.material)
+              ? mesh.material.map(getOptimizedMaterial)
+              : getOptimizedMaterial(mesh.material);
           }
         }
       });
@@ -202,6 +220,7 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
 
     cubeletsRef.current = records;
     setReady(true);
+    onReadyRef.current?.();
     onCubeStateChangeRef.current(true);
   }, [gltf]);
 
@@ -226,7 +245,7 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.repeat) return; // Prevent holding key from firing double turns
+      if (e.repeat) return;
 
       const key = e.key.toUpperCase();
       const inv = e.shiftKey ? -1 : 1;
@@ -256,7 +275,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  // Check if all cubelets match their initial position & orientation
   const checkIfSolved = useCallback(() => {
     const step = 3.2 / 3;
     for (const rec of cubeletsRef.current) {
@@ -271,7 +289,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
     return true;
   }, []);
 
-  // 60fps animation loop with tactile magnetic detent snap
   useFrame((_, delta) => {
     if (!ready || !rootGroupRef.current || !pivotGroupRef.current) return;
 
@@ -303,9 +320,10 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
     if (anim) {
       const isFastScramble = queue.length > 2;
       const speed = isFastScramble ? 12.5 : 6.4;
-      anim.progress = Math.min(1, anim.progress + delta * speed);
+      // Clamp delta to max 0.05s so lag spikes never skip frames awkwardly
+      const clampedDelta = Math.min(delta, 0.05);
+      anim.progress = Math.min(1, anim.progress + clampedDelta * speed);
 
-      // Use snappy overshoot curve on user turns, smooth ease-out during rapid scramble
       const eased = isFastScramble
         ? 1 - Math.pow(1 - anim.progress, 3)
         : tactileSnapEase(anim.progress);
@@ -313,7 +331,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
       pivotGroupRef.current.rotation[anim.move.axis] = anim.targetAngle * eased;
       pivotGroupRef.current.updateMatrixWorld(true);
 
-      // Trigger haptic + mechanical click right as the slice crosses the 90-degree detent (~82%)
       if (!anim.snapTriggered && anim.progress >= 0.82) {
         anim.snapTriggered = true;
         onSnapFeedbackRef.current?.(isScramblingRef.current);
@@ -324,10 +341,7 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
         pivotGroupRef.current.updateMatrixWorld(true);
 
         const step = 3.2 / 3;
-        const rotQuat = new THREE.Quaternion().setFromAxisAngle(
-          AXES_VECTORS[anim.move.axis],
-          anim.targetAngle
-        );
+        TMP_QUAT.setFromAxisAngle(AXES_VECTORS[anim.move.axis], anim.targetAngle);
 
         anim.selected.forEach((rec) => {
           rootGroupRef.current!.attach(rec.object);
@@ -338,7 +352,7 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
             Math.round(rec.object.position.z / step) * step
           );
 
-          rec.logicalGrid.applyQuaternion(rotQuat);
+          rec.logicalGrid.applyQuaternion(TMP_QUAT);
           rec.logicalGrid.set(
             THREE.MathUtils.clamp(Math.round(rec.logicalGrid.x), -1, 1),
             THREE.MathUtils.clamp(Math.round(rec.logicalGrid.y), -1, 1),
@@ -358,7 +372,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
     }
   });
 
-  // Project a 3D direction at `origin` into 2D screen pixels
   const projectDirectionToScreen = (origin: THREE.Vector3, dir3D: THREE.Vector3) => {
     const p1 = origin.clone().project(camera);
     const p2 = origin.clone().add(dir3D).project(camera);
@@ -368,9 +381,7 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
     );
   };
 
-  // Start touch/mouse drag on a cube face
   const handlePointerDown = (e: ThreeEvent<PointerEvent>) => {
-    // Ignore secondary touches (pinch-to-zoom) or locked animations
     if (!e.isPrimary) return;
     if (gestureLockRef.current || activeAnimRef.current || moveQueueRef.current.length > 0) return;
     if (performance.now() - lastMoveTimestampRef.current < 120) return;
@@ -415,7 +426,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
     }
   };
 
-  // Screen-space swipe matching with synchronous lock so one swipe never queues twice
   const handlePointerMove = (e: ThreeEvent<PointerEvent>) => {
     const drag = dragStateRef.current;
     if (!drag || !drag.active || e.pointerId !== drag.pointerId) return;
@@ -430,7 +440,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
 
     if (screenDelta.length() < 22) return;
 
-    // Immediately lock gesture synchronously before React renders
     gestureLockRef.current = true;
     dragStateRef.current = null;
     if (orbitRef.current) orbitRef.current.enabled = true;

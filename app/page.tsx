@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useCallback, useRef, Suspense } from "react";
 import { Canvas } from "@react-three/fiber";
-import { Environment, ContactShadows, Sparkles } from "@react-three/drei";
+import { Environment, Lightformer, ContactShadows } from "@react-three/drei";
 import RubiksCube, { Move, Axis, moveToNotation } from "./Components/RubiksCube";
 
 export default function Home() {
@@ -13,6 +13,7 @@ export default function Home() {
   const [isScrambling, setIsScrambling] = useState(false);
   const [cubeInstanceKey, setCubeInstanceKey] = useState(0);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [isModelReady, setIsModelReady] = useState(false);
 
   // Deterministic refs for animation & timer lifecycle
   const scrambleRemainingRef = useRef(0);
@@ -37,14 +38,13 @@ export default function Home() {
       if (timerStartRef.current !== null) {
         setElapsedMs(performance.now() - timerStartRef.current);
       }
-    }, 25);
+    }, 33);
 
     return () => clearInterval(interval);
   }, [timerRunning]);
 
   // Synthesize a subtle tactile plastic click + trigger mobile haptic pulse
   const triggerSnapFeedback = useCallback((duringScramble: boolean) => {
-    // Haptic feedback on mobile devices (light crisp pulse on user turns, subtle tick on scramble)
     if (typeof navigator !== "undefined" && "vibrate" in navigator) {
       try {
         navigator.vibrate(duringScramble ? 6 : 15);
@@ -73,7 +73,6 @@ export default function Home() {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
 
-      // Short percussive plastic snap
       osc.type = "triangle";
       const baseFreq = duringScramble ? 290 + Math.random() * 60 : 240 + Math.random() * 40;
       osc.frequency.setValueAtTime(baseFreq, now);
@@ -144,7 +143,6 @@ export default function Home() {
 
       if (solved && scrambleRemainingRef.current === 0 && playerMovedRef.current) {
         stopTimer();
-        // Celebratory double haptic pulse on solve
         if (typeof navigator !== "undefined" && "vibrate" in navigator) {
           try {
             navigator.vibrate([25, 50, 40]);
@@ -157,7 +155,6 @@ export default function Home() {
     [stopTimer]
   );
 
-  // Generate a 20-move random scramble avoiding redundant consecutive axes
   const handleScramble = () => {
     if (
       scrambleRemainingRef.current > 0 ||
@@ -262,7 +259,7 @@ export default function Home() {
       <header className="pointer-events-none absolute top-0 left-0 right-0 z-10 flex items-start justify-between gap-2 p-4 sm:items-center sm:p-6">
         <div>
           <h1 className="text-lg font-bold tracking-tight text-white sm:text-xl">
-            Rubik&apos;s Cube 3D
+            Crazy Cubes!
           </h1>
           <p className="hidden text-xs text-slate-400 sm:block">
             Drag any face to twist • Drag background to orbit • Keys: U D L R F B
@@ -319,6 +316,16 @@ export default function Home() {
         </div>
       </header>
 
+      {/* Loading Indicator while GLB initializes */}
+      {!isModelReady && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3">
+          <div className="h-8 w-8 animate-spin rounded-full border-2 border-sky-400 border-t-transparent" />
+          <span className="text-xs font-medium tracking-wide text-slate-400">
+            Loading 3D Cube...
+          </span>
+        </div>
+      )}
+
       {/* Solved Banner */}
       {isSolved && hasScrambled && !isScrambling && moveHistory.length > 0 && (
         <div className="pointer-events-none absolute top-20 left-1/2 z-20 w-max max-w-[90vw] -translate-x-1/2 animate-bounce sm:top-24">
@@ -328,23 +335,36 @@ export default function Home() {
         </div>
       )}
 
-      {/* 3D Scene */}
+      {/* 3D Scene (Optimized for mobile GPUs: capped DPR, zero network HDRI, static baked shadow) */}
       <Canvas
-        shadows
-        dpr={[1, 2]}
+        dpr={[1, 1.5]}
+        gl={{ antialias: true, powerPreference: "high-performance", alpha: true }}
         camera={{ position: [5.6, 4.8, 6.4], fov: 44 }}
         style={{ touchAction: "none" }}
       >
-        <ambientLight intensity={0.45} />
-        <directionalLight
-          position={[6, 10, 7]}
-          intensity={1.6}
-          castShadow
-          shadow-mapSize={[1024, 1024]}
-        />
-        <pointLight position={[-6, -4, -6]} intensity={0.6} color="#38bdf8" />
+        <ambientLight intensity={0.65} />
+        <directionalLight position={[6, 10, 7]} intensity={1.4} />
+        <directionalLight position={[-6, -4, -6]} intensity={0.45} color="#7dd3fc" />
 
-        <Environment preset="city" />
+        {/* Instant local studio reflections without external CDN HDRI download */}
+        <Environment resolution={64} frames={1}>
+          <Lightformer
+            form="rect"
+            intensity={2.2}
+            position={[0, 6, 3]}
+            rotation={[Math.PI / 3, 0, 0]}
+            scale={[10, 10, 1]}
+            color="#ffffff"
+          />
+          <Lightformer
+            form="rect"
+            intensity={1.1}
+            position={[-6, 2, -4]}
+            rotation={[0, Math.PI / 2, 0]}
+            scale={[8, 8, 1]}
+            color="#bae6fd"
+          />
+        </Environment>
 
         <Suspense fallback={null}>
           <RubiksCube
@@ -354,19 +374,21 @@ export default function Home() {
             onQueueMove={queueMove}
             onCubeStateChange={handleCubeStateChange}
             onSnapFeedback={triggerSnapFeedback}
+            onReady={() => setIsModelReady(true)}
             isScrambling={isScrambling}
           />
         </Suspense>
 
+        {/* frames={1} bakes the shadow once on load instead of rendering every frame */}
         <ContactShadows
+          frames={1}
+          resolution={256}
           position={[0, -2.5, 0]}
-          opacity={0.45}
-          scale={12}
-          blur={2.4}
+          opacity={0.4}
+          scale={11}
+          blur={2.2}
           far={4.5}
         />
-
-        <Sparkles count={30} scale={10} size={1.5} speed={0.25} opacity={0.25} color="#94a3b8" />
       </Canvas>
 
       {/* Bottom Controls */}
@@ -375,7 +397,7 @@ export default function Home() {
           <button
             type="button"
             onClick={handleScramble}
-            disabled={moveQueue.length > 0 || isScrambling}
+            disabled={!isModelReady || moveQueue.length > 0 || isScrambling}
             className="rounded-xl bg-sky-500 px-5 py-2.5 text-xs font-semibold text-slate-950 transition active:scale-95 hover:bg-sky-400 disabled:opacity-40 sm:py-2 sm:text-sm cursor-pointer"
           >
             {isScrambling ? "Scrambling..." : "Scramble"}
@@ -383,7 +405,7 @@ export default function Home() {
           <button
             type="button"
             onClick={handleUndo}
-            disabled={moveHistory.length === 0 || moveQueue.length > 0 || isScrambling}
+            disabled={!isModelReady || moveHistory.length === 0 || moveQueue.length > 0 || isScrambling}
             className="rounded-xl border border-white/10 bg-white/5 px-5 py-2.5 text-xs font-medium text-slate-200 transition active:scale-95 hover:bg-white/10 disabled:opacity-40 sm:py-2 sm:text-sm cursor-pointer"
           >
             Undo
@@ -391,7 +413,8 @@ export default function Home() {
           <button
             type="button"
             onClick={handleReset}
-            className="rounded-xl border border-white/10 bg-white/5 px-5 py-2.5 text-xs font-medium text-slate-200 transition active:scale-95 hover:bg-white/10 sm:py-2 sm:text-sm cursor-pointer"
+            disabled={!isModelReady}
+            className="rounded-xl border border-white/10 bg-white/5 px-5 py-2.5 text-xs font-medium text-slate-200 transition active:scale-95 hover:bg-white/10 disabled:opacity-40 sm:py-2 sm:text-sm cursor-pointer"
           >
             Reset
           </button>
