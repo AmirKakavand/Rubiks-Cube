@@ -8,8 +8,6 @@ import RubiksCube, { Move, Axis, moveToNotation } from "./Components/RubiksCube"
 export default function Home() {
   const [moveQueue, setMoveQueue] = useState<Move[]>([]);
   const [moveHistory, setMoveHistory] = useState<Move[]>([]);
-  const [isSolved, setIsSolved] = useState(true);
-  const [hasScrambled, setHasScrambled] = useState(false);
   const [isScrambling, setIsScrambling] = useState(false);
   const [cubeInstanceKey, setCubeInstanceKey] = useState(0);
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -24,10 +22,8 @@ export default function Home() {
   const soundEnabledRef = useRef(soundEnabled);
   soundEnabledRef.current = soundEnabled;
 
-  // Reusable Web Audio context for crisp plastic click feedback
   const audioCtxRef = useRef<AudioContext | null>(null);
 
-  // Speedrun timer state
   const [elapsedMs, setElapsedMs] = useState(0);
   const [timerRunning, setTimerRunning] = useState(false);
 
@@ -43,13 +39,12 @@ export default function Home() {
     return () => clearInterval(interval);
   }, [timerRunning]);
 
-  // Synthesize a subtle tactile plastic click + trigger mobile haptic pulse
   const triggerSnapFeedback = useCallback((duringScramble: boolean) => {
     if (typeof navigator !== "undefined" && "vibrate" in navigator) {
       try {
         navigator.vibrate(duringScramble ? 6 : 15);
       } catch {
-        // Ignore on unsupported browsers
+        // Ignore
       }
     }
 
@@ -88,7 +83,7 @@ export default function Home() {
       osc.start(now);
       osc.stop(now + 0.045);
     } catch {
-      // Ignore audio errors if blocked before user interaction
+      // Ignore
     }
   }, []);
 
@@ -123,7 +118,7 @@ export default function Home() {
   );
 
   const handleMoveComplete = useCallback((completed: Move) => {
-    setMoveQueue((prev) => prev.slice(1));
+    setMoveQueue((prev) => prev.filter((m) => m !== completed));
 
     if (scrambleRemainingRef.current > 0) {
       scrambleRemainingRef.current -= 1;
@@ -139,8 +134,6 @@ export default function Home() {
 
   const handleCubeStateChange = useCallback(
     (solved: boolean) => {
-      setIsSolved(solved);
-
       if (solved && scrambleRemainingRef.current === 0 && playerMovedRef.current) {
         stopTimer();
         if (typeof navigator !== "undefined" && "vibrate" in navigator) {
@@ -195,8 +188,6 @@ export default function Home() {
     setTimerRunning(false);
     setElapsedMs(0);
     setMoveHistory([]);
-    setIsSolved(false);
-    setHasScrambled(true);
     setIsScrambling(true);
     setMoveQueue(scrambleMoves);
   };
@@ -235,11 +226,9 @@ export default function Home() {
 
     setMoveQueue([]);
     setMoveHistory([]);
-    setHasScrambled(false);
     setIsScrambling(false);
     setTimerRunning(false);
     setElapsedMs(0);
-    setIsSolved(true);
     setCubeInstanceKey((k) => k + 1);
   };
 
@@ -316,7 +305,7 @@ export default function Home() {
         </div>
       </header>
 
-      {/* Loading Indicator while GLB initializes */}
+      {/* Loading Indicator */}
       {!isModelReady && (
         <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-3">
           <div className="h-8 w-8 animate-spin rounded-full border-2 border-sky-400 border-t-transparent" />
@@ -326,16 +315,7 @@ export default function Home() {
         </div>
       )}
 
-      {/* Solved Banner */}
-      {isSolved && hasScrambled && !isScrambling && moveHistory.length > 0 && (
-        <div className="pointer-events-none absolute top-20 left-1/2 z-20 w-max max-w-[90vw] -translate-x-1/2 animate-bounce sm:top-24">
-          <div className="rounded-full border border-emerald-400/40 bg-emerald-500/25 px-5 py-2 text-center text-xs font-semibold text-emerald-200 backdrop-blur-md shadow-lg sm:px-6 sm:text-sm">
-            Solved in {formatTime(elapsedMs)} ({moveHistory.length} moves)!
-          </div>
-        </div>
-      )}
-
-      {/* 3D Scene (Optimized for mobile GPUs: capped DPR, zero network HDRI, static baked shadow) */}
+      {/* 3D Scene */}
       <Canvas
         dpr={[1, 1.5]}
         gl={{ antialias: true, powerPreference: "high-performance", alpha: true }}
@@ -346,7 +326,6 @@ export default function Home() {
         <directionalLight position={[6, 10, 7]} intensity={1.4} />
         <directionalLight position={[-6, -4, -6]} intensity={0.45} color="#7dd3fc" />
 
-        {/* Instant local studio reflections without external CDN HDRI download */}
         <Environment resolution={64} frames={1}>
           <Lightformer
             form="rect"
@@ -379,7 +358,6 @@ export default function Home() {
           />
         </Suspense>
 
-        {/* frames={1} bakes the shadow once on load instead of rendering every frame */}
         <ContactShadows
           frames={1}
           resolution={256}

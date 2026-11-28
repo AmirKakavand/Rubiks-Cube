@@ -10,6 +10,7 @@ import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
 export type Axis = "x" | "y" | "z";
 
 export interface Move {
+  id?: number;
   axis: Axis;
   layer: -1 | 0 | 1;
   dir: 1 | -1;
@@ -39,7 +40,6 @@ const AXES_VECTORS: Record<Axis, THREE.Vector3> = {
   z: new THREE.Vector3(0, 0, 1),
 };
 
-// Reusable math objects to prevent GC stutters in useFrame
 const TMP_QUAT = new THREE.Quaternion();
 
 export function moveToNotation(axis: Axis, layer: -1 | 0 | 1, dir: 1 | -1): string {
@@ -105,8 +105,14 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
   const isScramblingRef = useRef(isScrambling);
   isScramblingRef.current = isScrambling;
 
-  const gestureLockRef = useRef(false);
-  const lastMoveTimestampRef = useRef(0);
+  // Deduplication tracking so a completed Move object is NEVER animated twice before React flushes state
+  const completedMoveObjsRef = useRef<WeakSet<Move>>(new WeakSet());
+
+  // Strict 1-move-per-touch-press lifecycle locks
+  const activePointerIdRef = useRef<number | null>(null);
+  const pointerSpentRef = useRef(false);
+  const awaitingMoveStartRef = useRef(false);
+  const lastMoveEndTimeRef = useRef(0);
 
   const activeAnimRef = useRef<{
     move: Move;
@@ -117,7 +123,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
   } | null>(null);
 
   const dragStateRef = useRef<{
-    active: boolean;
     pointerId: number;
     startScreen: THREE.Vector2;
     normal: THREE.Vector3;
@@ -157,7 +162,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
       rootGroupRef.current.remove(rootGroupRef.current.children[0]);
     }
 
-    // Deduplicate materials by color/name so all 27 cubelets share just ~7 GPU shader instances
     const sharedMaterials = new Map<string, THREE.Material>();
 
     const getOptimizedMaterial = (mat: THREE.Material): THREE.Material => {
@@ -224,28 +228,34 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
     onCubeStateChangeRef.current(true);
   }, [gltf]);
 
-  // Global pointerup/pointercancel safety net
   useEffect(() => {
-    const handleGlobalPointerUp = () => {
-      dragStateRef.current = null;
-      if (orbitRef.current) {
-        orbitRef.current.enabled = true;
+    const handleGlobalPointerEnd = (e: PointerEvent) => {
+      if (activePointerIdRef.current !== null && e.pointerId === activePointerIdRef.current) {
+        activePointerIdRef.current = null;
+        pointerSpentRef.current = false;
+        dragStateRef.current = null;
+        if (orbitRef.current) {
+          orbitRef.current.enabled = true;
+        }
       }
     };
 
-    window.addEventListener("pointerup", handleGlobalPointerUp);
-    window.addEventListener("pointercancel", handleGlobalPointerUp);
+    window.addEventListener("pointerup", handleGlobalPointerEnd);
+    window.addEventListener("pointercancel", handleGlobalPointerEnd);
     return () => {
-      window.removeEventListener("pointerup", handleGlobalPointerUp);
-      window.removeEventListener("pointercancel", handleGlobalPointerUp);
+      window.removeEventListener("pointerup", handleGlobalPointerEnd);
+      window.removeEventListener("pointercancel", handleGlobalPointerEnd);
     };
   }, []);
 
-  // Keyboard controls (U, D, L, R, F, B + Shift for prime)
+  // Keyboard controls
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.repeat) return;
+      if (activeAnimRef.current || awaitingMoveStartRef.current || moveQueueRef.current.length > 0) {
+        return;
+      }
 
       const key = e.key.toUpperCase();
       const inv = e.shiftKey ? -1 : 1;
@@ -262,6 +272,7 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
       const mapped = keyMap[key];
       if (mapped) {
         const dir = (mapped.baseDir * inv) as 1 | -1;
+        awaitingMoveStartRef.current = true;
         onQueueMoveRef.current({
           axis: mapped.axis,
           layer: mapped.layer,
@@ -292,10 +303,15 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
   useFrame((_, delta) => {
     if (!ready || !rootGroupRef.current || !pivotGroupRef.current) return;
 
-    const queue = moveQueueRef.current;
+    // Filter out any move object already completed in an earlier frame before React flushed state
+    const pendingQueue = moveQueueRef.current.filter(
+      (m) => !completedMoveObjsRef.current.has(m)
+    );
 
-    if (!activeAnimRef.current && queue.length > 0) {
-      const nextMove = queue[0];
+    if (!activeAnimRef.current && pendingQueue.length > 0) {
+      awaitingMoveStartRef.current = false;
+      const nextMove = pendingQueue[0];
+
       const selected = cubeletsRef.current.filter(
         (rec) => Math.round(rec.logicalGrid[nextMove.axis]) === nextMove.layer
       );
@@ -318,9 +334,8 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
 
     const anim = activeAnimRef.current;
     if (anim) {
-      const isFastScramble = queue.length > 2;
+      const isFastScramble = pendingQueue.length > 2;
       const speed = isFastScramble ? 12.5 : 6.4;
-      // Clamp delta to max 0.05s so lag spikes never skip frames awkwardly
       const clampedDelta = Math.min(delta, 0.05);
       anim.progress = Math.min(1, anim.progress + clampedDelta * speed);
 
@@ -362,9 +377,11 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
 
         pivotGroupRef.current.rotation.set(0, 0, 0);
         const completed = anim.move;
+
+        // Mark this Move object as completed synchronously so the next frame cannot re-run it
+        completedMoveObjsRef.current.add(completed);
         activeAnimRef.current = null;
-        gestureLockRef.current = false;
-        lastMoveTimestampRef.current = performance.now();
+        lastMoveEndTimeRef.current = performance.now();
 
         onCubeStateChangeRef.current(checkIfSolved());
         onMoveCompleteRef.current(completed);
@@ -382,12 +399,19 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
   };
 
   const handlePointerDown = (e: ThreeEvent<PointerEvent>) => {
-    if (!e.isPrimary) return;
-    if (gestureLockRef.current || activeAnimRef.current || moveQueueRef.current.length > 0) return;
-    if (performance.now() - lastMoveTimestampRef.current < 120) return;
-    if (!e.face) return;
-
     e.stopPropagation();
+
+    if (!e.isPrimary) return;
+    if (activePointerIdRef.current !== null) return;
+    if (
+      awaitingMoveStartRef.current ||
+      activeAnimRef.current ||
+      moveQueueRef.current.length > 0
+    ) {
+      return;
+    }
+    if (performance.now() - lastMoveEndTimeRef.current < 80) return;
+    if (!e.face) return;
 
     let clickedObj: THREE.Object3D | null = e.object;
     let matchedRecord: CubeletRecord | undefined;
@@ -412,8 +436,10 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
     else if (absY >= absX && absY >= absZ) snappedNormal.set(0, Math.sign(worldNormal.y), 0);
     else snappedNormal.set(0, 0, Math.sign(worldNormal.z));
 
+    activePointerIdRef.current = e.pointerId;
+    pointerSpentRef.current = false;
+
     dragStateRef.current = {
-      active: true,
       pointerId: e.pointerId,
       startScreen: new THREE.Vector2(e.clientX, e.clientY),
       normal: snappedNormal,
@@ -427,22 +453,28 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
   };
 
   const handlePointerMove = (e: ThreeEvent<PointerEvent>) => {
-    const drag = dragStateRef.current;
-    if (!drag || !drag.active || e.pointerId !== drag.pointerId) return;
-    if (gestureLockRef.current) return;
-
     e.stopPropagation();
+
+    if (pointerSpentRef.current) return;
+    const drag = dragStateRef.current;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    if (
+      awaitingMoveStartRef.current ||
+      activeAnimRef.current ||
+      moveQueueRef.current.length > 0
+    ) {
+      return;
+    }
 
     const screenDelta = new THREE.Vector2(
       e.clientX - drag.startScreen.x,
       e.clientY - drag.startScreen.y
     );
 
-    if (screenDelta.length() < 22) return;
+    if (screenDelta.length() < 24) return;
 
-    gestureLockRef.current = true;
+    pointerSpentRef.current = true;
     dragStateRef.current = null;
-    if (orbitRef.current) orbitRef.current.enabled = true;
 
     const swipeNorm = screenDelta.clone().normalize();
 
@@ -470,10 +502,7 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
 
     const swipeDir3D = AXES_VECTORS[bestAxis].clone().multiplyScalar(bestSign);
     const rotAxisVec = new THREE.Vector3().crossVectors(drag.normal, swipeDir3D);
-    if (rotAxisVec.lengthSq() < 0.5) {
-      gestureLockRef.current = false;
-      return;
-    }
+    if (rotAxisVec.lengthSq() < 0.5) return;
 
     let rotAxis: Axis = "y";
     let rotDir: 1 | -1 = 1;
@@ -491,19 +520,13 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
 
     const layer = THREE.MathUtils.clamp(Math.round(drag.gridPos[rotAxis]), -1, 1) as -1 | 0 | 1;
 
+    awaitingMoveStartRef.current = true;
     onQueueMoveRef.current({
       axis: rotAxis,
       layer,
       dir: rotDir,
       notation: moveToNotation(rotAxis, layer, rotDir),
     });
-  };
-
-  const releaseDrag = () => {
-    dragStateRef.current = null;
-    if (orbitRef.current) {
-      orbitRef.current.enabled = true;
-    }
   };
 
   const isPortrait = size.width < size.height;
@@ -513,8 +536,6 @@ const RubiksCube: React.FC<RubiksCubeProps> = ({
       <group
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={releaseDrag}
-        onPointerCancel={releaseDrag}
       >
         <group ref={rootGroupRef} />
         <group ref={pivotGroupRef} />

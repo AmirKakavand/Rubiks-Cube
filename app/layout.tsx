@@ -14,7 +14,7 @@ const geistMono = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "Rubik's Cube 3D",
+  title: "3D Rubik's Cube",
   description: "Interactive 3D Rubik's Cube built with React Three Fiber",
 };
 
